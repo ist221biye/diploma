@@ -1,0 +1,8 @@
+# Prevent execution of any server-side scripts in this directory
+php_flag engine off
+
+<FilesMatch "\.(php|phtml|php3|php4|php5|php7|php8|phar|shtml|asp|aspx|cgi|pl|py)$">
+    Require all denied
+</FilesMatch>
+
+Options -Indexes
