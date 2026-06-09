@@ -87,19 +87,24 @@ class Product
         );
     }
 
-    public static function decreaseStock(int $id, int $qty): void
+    public static function getStock(int $id): int
+    {
+        $rows = self::getById($id);
+        return !empty($rows) ? (int)$rows[0]['stock'] : 0;
+    }
+
+    public static function decreaseStock(int $id, int $qty): bool
     {
         $db = Core::getInstance()->db;
-        $db->Run(
-            "UPDATE products SET stock = GREATEST(0, stock - ?) WHERE id = ?",
-            [$qty, $id]
-        );
+        return $db->execute(
+            "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
+            [$qty, $id, $qty]
+        ) > 0;
     }
 
     public static function isInStock(int $id, int $qty = 1): bool
     {
-        $rows = self::getById($id);
-        return !empty($rows) && (int)$rows[0]['stock'] >= $qty;
+        return self::getStock($id) >= $qty;
     }
 
 

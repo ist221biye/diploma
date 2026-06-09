@@ -27,10 +27,10 @@
                 </p>
                 <p class="fw-bold text-danger"><?= $h($item['price']) ?> UAH</p>
                 <div class="mt-auto d-flex gap-2">
-                    <a href="/product/details?id=<?= (int)$item['product_id'] ?>" class="btn btn-sport btn-sm flex-grow-1">Деталі</a>
+                    <a href="/product/details?id=<?= (int)$item['id'] ?>" class="btn btn-sport btn-sm flex-grow-1">Деталі</a>
                     <form method="post" action="/wishlist/remove">
                         <input type="hidden" name="csrf_token" value="<?= $h($_SESSION['csrf_token'] ?? '') ?>">
-                        <input type="hidden" name="product_id" value="<?= (int)$item['product_id'] ?>">
+                        <input type="hidden" name="product_id" value="<?= (int)$item['id'] ?>">
                         <button type="submit" class="btn btn-outline-danger btn-sm" title="Видалити"><i class="bi bi-trash"></i></button>
                     </form>
                 </div>

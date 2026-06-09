@@ -2,9 +2,8 @@
 
 namespace controllers;
 
-use core\Core;
-use models\Order;
 use core\Controller;
+use models\Order;
 use models\Product;
 use models\User;
 use models\UserAction;
@@ -23,11 +22,26 @@ class OrderController extends Controller
             $quantity  = max(1, intval($_POST['quantity']));
             $userId    = intval($_SESSION['user']['id']);
 
-            Order::AddOrder($productId,$userId,$quantity);
-            Product::decreaseStock($productId, $quantity);
+            if (!Product::isInStock($productId, $quantity)) {
+                $stock = Product::getStock($productId);
+                $_SESSION['flash_error'] = $stock <= 0
+                    ? 'Товар відсутній на складі.'
+                    : "Доступно лише {$stock} шт.";
+                header('Location: /product/details?id=' . $productId);
+                exit();
+            }
+
+            if (!Product::decreaseStock($productId, $quantity)) {
+                $_SESSION['flash_error'] = 'Товар закінчився на складі. Спробуйте пізніше.';
+                header('Location: /product/details?id=' . $productId);
+                exit();
+            }
+
+            Order::AddOrder($productId, $userId, $quantity);
             UserAction::log('purchase', $productId);
 
             header('Location: /order/confirmation');
+            exit();
         }
     }
 

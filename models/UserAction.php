@@ -7,6 +7,64 @@ class UserAction
 {
     protected static string $tableName = 'user_actions';
 
+    private static array $actionWeights = [
+        'view'        => 1,
+        'add_to_cart' => 3,
+        'purchase'    => 5,
+        'wishlist'    => 2,
+        'review'      => 2,
+    ];
+
+    /**
+     * Import missing purchase/wishlist signals from orders and wishlist tables.
+     */
+    public static function syncUserProfileFromSources(int $userId): void
+    {
+        if ($userId <= 0) {
+            return;
+        }
+
+        $db = Core::getInstance()->db;
+
+        $orders = $db->Run(
+            "SELECT o.product_id
+             FROM orders o
+             LEFT JOIN " . self::$tableName . " ua
+                ON ua.user_id = o.user_id
+               AND ua.product_id = o.product_id
+               AND ua.action_type = 'purchase'
+             WHERE o.user_id = ? AND ua.id IS NULL",
+            [$userId]
+        );
+        foreach ($orders as $order) {
+            self::logForUser($userId, 'purchase', (int)$order['product_id']);
+        }
+
+        $wishlist = $db->Run(
+            "SELECT w.product_id
+             FROM wishlist w
+             LEFT JOIN " . self::$tableName . " ua
+                ON ua.user_id = w.user_id
+               AND ua.product_id = w.product_id
+               AND ua.action_type = 'wishlist'
+             WHERE w.user_id = ? AND ua.id IS NULL",
+            [$userId]
+        );
+        foreach ($wishlist as $item) {
+            self::logForUser($userId, 'wishlist', (int)$item['product_id']);
+        }
+    }
+
+    private static function logForUser(int $userId, string $actionType, ?int $productId = null): void
+    {
+        $db = Core::getInstance()->db;
+        $db->Run(
+            "INSERT INTO " . self::$tableName . " (user_id, session_id, action_type, product_id)
+             VALUES (?, '', ?, ?)",
+            [$userId, $actionType, $productId]
+        );
+    }
+
     /**
      * Log a user action.
      */
@@ -78,35 +136,23 @@ class UserAction
     }
 
     /**
-     * Recommend products based on user's viewed categories.
+     * Recommend products based on weighted user interests.
      */
     public static function getRecommendedForUser(int $limit = 8): array
     {
         $db = Core::getInstance()->db;
         $userId = $_SESSION['user']['id'] ?? null;
-        $sessionId = session_id();
+        if ($userId) {
+            self::syncUserProfileFromSources((int)$userId);
+        }
 
-        $where = $userId ? "ua.user_id = ?" : "ua.session_id = ?";
-        $param = $userId ?: $sessionId;
-
-        // Get categories the user has viewed
-        $rows = $db->Run(
-            "SELECT p.category_id, COUNT(*) AS cnt
-             FROM " . self::$tableName . " ua
-             JOIN products p ON p.id = ua.product_id
-             WHERE {$where} AND ua.action_type = 'view' AND p.category_id IS NOT NULL
-             GROUP BY p.category_id
-             ORDER BY cnt DESC
-             LIMIT 3",
-            [$param]
-        );
-
-        if (empty($rows)) {
-            // Fallback: popular products
+        $categoryScores = self::buildCategoryScores($userId);
+        if (empty($categoryScores)) {
             return $db->Run(
                 "SELECT p.*, COUNT(o.id) AS order_count
                  FROM products p
                  LEFT JOIN orders o ON o.product_id = p.id
+                 WHERE p.stock > 0
                  GROUP BY p.id
                  ORDER BY order_count DESC, p.id DESC
                  LIMIT ?",
@@ -114,30 +160,25 @@ class UserAction
             );
         }
 
-        $catIds = array_column($rows, 'category_id');
+        $topCats = array_slice(array_keys($categoryScores), 0, 3);
+        $purchasedIds = self::getPurchasedProductIds($userId);
         $viewedIds = self::getRecentlyViewed(50);
 
-        $placeholders = implode(',', array_fill(0, count($catIds), '?'));
-        $params = $catIds;
-
-        $excludeClause = '';
-        if (!empty($viewedIds)) {
-            $excludePlaceholders = implode(',', array_fill(0, count($viewedIds), '?'));
-            $excludeClause = "AND p.id NOT IN ({$excludePlaceholders})";
-            $params = array_merge($params, $viewedIds);
+        $products = self::fetchCategoryProducts($topCats, $purchasedIds, $limit * 2, true);
+        if (count($products) < $limit && !empty($viewedIds)) {
+            $products = array_merge(
+                $products,
+                self::fetchCategoryProducts($topCats, $viewedIds, $limit * 2, true)
+            );
+        }
+        if (count($products) < $limit) {
+            $products = array_merge(
+                $products,
+                self::fetchCategoryProducts($topCats, [], $limit * 2, true)
+            );
         }
 
-        $params[] = $limit;
-
-        return $db->Run(
-            "SELECT p.*, c.name AS category_name
-             FROM products p
-             LEFT JOIN categories c ON c.id = p.category_id
-             WHERE p.category_id IN ({$placeholders}) {$excludeClause}
-             ORDER BY RAND()
-             LIMIT ?",
-            $params
-        );
+        return self::uniqueProducts(array_slice($products, 0, $limit));
     }
 
     /**
@@ -233,73 +274,35 @@ class UserAction
     public static function getWeightedRecommendations(int $limit = 12): array
     {
         $db = Core::getInstance()->db;
-        $userId = $_SESSION['user']['id'] ?? null;
-        if (!$userId) return [];
-
-        $weights = ['view' => 1, 'add_to_cart' => 3, 'purchase' => 5, 'wishlist' => 2, 'review' => 2];
-
-        // Step 1: Build user interest profile — category scores
-        $rows = $db->Run(
-            "SELECT p.category_id, ua.action_type, COUNT(*) AS cnt
-             FROM " . self::$tableName . " ua
-             JOIN products p ON p.id = ua.product_id
-             WHERE ua.user_id = ? AND p.category_id IS NOT NULL AND ua.product_id IS NOT NULL
-             GROUP BY p.category_id, ua.action_type",
-            [$userId]
-        );
-
-        if (empty($rows)) return [];
-
-        $categoryScores = [];
-        foreach ($rows as $r) {
-            $catId = (int)$r['category_id'];
-            $w = $weights[$r['action_type']] ?? 0;
-            $categoryScores[$catId] = ($categoryScores[$catId] ?? 0) + (int)$r['cnt'] * $w;
+        $userId = (int)($_SESSION['user']['id'] ?? 0);
+        if ($userId <= 0) {
+            return [];
         }
-        arsort($categoryScores);
 
-        // Step 2: Get products user already interacted with (to exclude)
-        $interacted = $db->Run(
-            "SELECT DISTINCT product_id FROM " . self::$tableName . "
-             WHERE user_id = ? AND product_id IS NOT NULL",
-            [$userId]
-        );
-        $excludeIds = array_column($interacted, 'product_id');
+        self::syncUserProfileFromSources($userId);
+        $categoryScores = self::buildCategoryScores($userId);
+        if (empty($categoryScores)) {
+            return [];
+        }
 
-        // Step 3: Fetch candidate products from top categories
         $topCats = array_slice(array_keys($categoryScores), 0, 5);
-        if (empty($topCats)) return [];
+        $purchasedIds = self::getPurchasedProductIds($userId);
+        $candidates = self::fetchCategoryProducts($topCats, $purchasedIds, $limit * 3, true);
 
-        $catPlaceholders = implode(',', array_fill(0, count($topCats), '?'));
-        $params = $topCats;
-
-        $excludeClause = '';
-        if (!empty($excludeIds)) {
-            $exclPlaceholders = implode(',', array_fill(0, count($excludeIds), '?'));
-            $excludeClause = "AND p.id NOT IN ($exclPlaceholders)";
-            $params = array_merge($params, $excludeIds);
+        if (count($candidates) < $limit) {
+            $viewedIds = self::getRecentlyViewed(100);
+            $candidates = self::uniqueProducts(array_merge(
+                $candidates,
+                self::fetchCategoryProducts($topCats, array_merge($purchasedIds, $viewedIds), $limit * 3, true)
+            ));
         }
-        $params[] = $limit * 3; // get more, then rank
+        if (count($candidates) < $limit) {
+            $candidates = self::uniqueProducts(array_merge(
+                $candidates,
+                self::fetchCategoryProducts($topCats, [], $limit * 3, true)
+            ));
+        }
 
-        $candidates = $db->Run(
-            "SELECT p.id, p.name, p.brand, p.price, p.image, p.category_id, p.stock,
-                    c.name AS category_name,
-                    COALESCE(pop.view_count, 0) AS popularity
-             FROM products p
-             LEFT JOIN categories c ON c.id = p.category_id
-             LEFT JOIN (
-                 SELECT product_id, COUNT(*) AS view_count
-                 FROM " . self::$tableName . "
-                 WHERE action_type = 'view'
-                 GROUP BY product_id
-             ) pop ON pop.product_id = p.id
-             WHERE p.category_id IN ($catPlaceholders) $excludeClause
-             ORDER BY popularity DESC
-             LIMIT ?",
-            $params
-        );
-
-        // Step 4: Score and annotate each candidate
         $totalScore = array_sum($categoryScores);
         $result = [];
         foreach ($candidates as $c) {
@@ -310,7 +313,6 @@ class UserAction
             $result[] = $c;
         }
 
-        // Sort by score desc, then popularity
         usort($result, function ($a, $b) {
             return ($b['score'] <=> $a['score']) ?: ($b['popularity'] <=> $a['popularity']);
         });
@@ -342,6 +344,7 @@ class UserAction
      */
     public static function getUserInterests(int $userId): array
     {
+        self::syncUserProfileFromSources($userId);
         $db = Core::getInstance()->db;
         return $db->Run(
             "SELECT c.name AS category_name, c.id AS category_id,
@@ -380,5 +383,115 @@ class UserAction
             [$userId]
         );
         return $rows[0] ?? [];
+    }
+
+    private static function buildCategoryScores(?int $userId): array
+    {
+        $db = Core::getInstance()->db;
+        $rows = [];
+
+        if ($userId) {
+            $rows = $db->Run(
+                "SELECT p.category_id, ua.action_type, COUNT(*) AS cnt
+                 FROM " . self::$tableName . " ua
+                 JOIN products p ON p.id = ua.product_id
+                 WHERE ua.user_id = ? AND p.category_id IS NOT NULL AND ua.product_id IS NOT NULL
+                 GROUP BY p.category_id, ua.action_type",
+                [$userId]
+            );
+        } else {
+            $rows = $db->Run(
+                "SELECT p.category_id, ua.action_type, COUNT(*) AS cnt
+                 FROM " . self::$tableName . " ua
+                 JOIN products p ON p.id = ua.product_id
+                 WHERE ua.session_id = ? AND p.category_id IS NOT NULL AND ua.product_id IS NOT NULL
+                 GROUP BY p.category_id, ua.action_type",
+                [session_id()]
+            );
+        }
+
+        $categoryScores = [];
+        foreach ($rows as $r) {
+            $catId = (int)$r['category_id'];
+            $weight = self::$actionWeights[$r['action_type']] ?? 0;
+            $categoryScores[$catId] = ($categoryScores[$catId] ?? 0) + (int)$r['cnt'] * $weight;
+        }
+
+        arsort($categoryScores);
+        return $categoryScores;
+    }
+
+    private static function getPurchasedProductIds(?int $userId): array
+    {
+        if (!$userId) {
+            return [];
+        }
+
+        $db = Core::getInstance()->db;
+        $rows = $db->Run(
+            "SELECT DISTINCT product_id
+             FROM " . self::$tableName . "
+             WHERE user_id = ? AND action_type = 'purchase' AND product_id IS NOT NULL
+             UNION
+             SELECT DISTINCT product_id
+             FROM orders
+             WHERE user_id = ?",
+            [$userId, $userId]
+        );
+
+        return array_map('intval', array_column($rows, 'product_id'));
+    }
+
+    private static function fetchCategoryProducts(array $categoryIds, array $excludeIds, int $limit, bool $inStockOnly = false): array
+    {
+        if (empty($categoryIds) || $limit <= 0) {
+            return [];
+        }
+
+        $db = Core::getInstance()->db;
+        $catPlaceholders = implode(',', array_fill(0, count($categoryIds), '?'));
+        $params = $categoryIds;
+        $excludeClause = '';
+        if (!empty($excludeIds)) {
+            $excludeIds = array_values(array_unique(array_map('intval', $excludeIds)));
+            $exclPlaceholders = implode(',', array_fill(0, count($excludeIds), '?'));
+            $excludeClause = "AND p.id NOT IN ($exclPlaceholders)";
+            $params = array_merge($params, $excludeIds);
+        }
+        $stockClause = $inStockOnly ? 'AND p.stock > 0' : '';
+        $params[] = $limit;
+
+        return $db->Run(
+            "SELECT p.id, p.name, p.brand, p.price, p.image, p.category_id, p.stock,
+                    c.name AS category_name,
+                    COALESCE(pop.view_count, 0) AS popularity
+             FROM products p
+             LEFT JOIN categories c ON c.id = p.category_id
+             LEFT JOIN (
+                 SELECT product_id, COUNT(*) AS view_count
+                 FROM " . self::$tableName . "
+                 WHERE action_type = 'view'
+                 GROUP BY product_id
+             ) pop ON pop.product_id = p.id
+             WHERE p.category_id IN ($catPlaceholders) $excludeClause $stockClause
+             ORDER BY popularity DESC, p.id DESC
+             LIMIT ?",
+            $params
+        );
+    }
+
+    private static function uniqueProducts(array $products): array
+    {
+        $seen = [];
+        $result = [];
+        foreach ($products as $product) {
+            $id = (int)($product['id'] ?? 0);
+            if ($id <= 0 || isset($seen[$id])) {
+                continue;
+            }
+            $seen[$id] = true;
+            $result[] = $product;
+        }
+        return $result;
     }
 }

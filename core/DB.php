@@ -82,6 +82,22 @@ class DB
         }
     }
 
+    public function execute($query, $data = null): int
+    {
+        try {
+            $stmt = $this->pdo->prepare($query);
+            if (empty($data)) {
+                $stmt->execute();
+            } else {
+                $stmt->execute($data);
+            }
+            return $stmt->rowCount();
+        } catch (\PDOException $e) {
+            error_log('DB execute() failed: ' . $e->getMessage() . ' | Query: ' . $query);
+            return 0;
+        }
+    }
+
 
 
     public function SELECT_FROM($table, $fields = "*"){

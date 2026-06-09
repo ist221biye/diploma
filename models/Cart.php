@@ -18,6 +18,11 @@ class Cart
         $_SESSION[self::$sessionKey] = $cart;
     }
 
+    public static function getQuantity(int $productId): int
+    {
+        return (int)(self::getItems()[$productId] ?? 0);
+    }
+
     public static function remove(int $productId): void
     {
         $cart = self::getItems();

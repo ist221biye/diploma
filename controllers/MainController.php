@@ -34,6 +34,7 @@ class MainController extends Controller
         $recentlyViewed = [];
         $recommended    = [];
         if (User::IsUserAuthenticated()) {
+            UserAction::syncUserProfileFromSources((int)$_SESSION['user']['id']);
             $recentIds = UserAction::getRecentlyViewed(6);
             if (!empty($recentIds)) {
                 $recentlyViewed = $productModel->getByIds($recentIds);

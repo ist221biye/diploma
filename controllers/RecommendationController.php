@@ -16,6 +16,7 @@ class RecommendationController extends Controller
         }
 
         $userId = (int)$_SESSION['user']['id'];
+        UserAction::syncUserProfileFromSources($userId);
 
         $recommendations = UserAction::getWeightedRecommendations(12);
         $interests       = UserAction::getUserInterests($userId);

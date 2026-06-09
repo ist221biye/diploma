@@ -75,11 +75,16 @@
                 </div>
 
                 <!-- Actions -->
+                <?php $stockQty = (int)($product['stock'] ?? 0); ?>
+                <?php if (!empty($_SESSION['flash_error'])): ?>
+                <div class="alert alert-danger py-2 mb-3"><?= $h($_SESSION['flash_error']) ?></div>
+                <?php unset($_SESSION['flash_error']); endif; ?>
                 <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
+                    <?php if ($stockQty > 0): ?>
                     <form class="d-flex gap-2 align-items-center order-form" method="post" action="/order/create">
                         <input type="hidden" name="csrf_token" value="<?= $h($_SESSION['csrf_token'] ?? '') ?>">
                         <input type="hidden" name="product_id" value="<?= $h($product['id']) ?>">
-                        <input type="number" class="form-control" name="quantity" min="1" value="1" style="width:80px;border-radius:var(--radius);" required>
+                        <input type="number" class="form-control" name="quantity" min="1" max="<?= $stockQty ?>" value="1" style="width:80px;border-radius:var(--radius);" required>
                         <button type="submit" class="btn btn-accent"><i class="bi bi-lightning-fill me-1"></i> Купити зараз</button>
                     </form>
                     <?php if (isset($_SESSION['user'])): ?>
@@ -89,6 +94,9 @@
                         <input type="hidden" name="quantity" value="1">
                         <button type="submit" class="btn btn-sport"><i class="bi bi-cart-plus me-1"></i> В кошик</button>
                     </form>
+                    <?php endif; ?>
+                    <?php else: ?>
+                    <button type="button" class="btn btn-secondary" disabled><i class="bi bi-x-circle me-1"></i> Неможливо замовити</button>
                     <?php endif; ?>
                 </div>
 

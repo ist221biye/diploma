@@ -28,9 +28,27 @@ class CartController extends Controller
             $this->validateCsrf();
             $productId = intval($_POST['product_id'] ?? 0);
             $qty       = max(1, intval($_POST['quantity'] ?? 1));
+
             if ($productId > 0) {
-                Cart::add($productId, $qty);
-                UserAction::log('add_to_cart', $productId);
+                $stock = Product::getStock($productId);
+                if ($stock <= 0) {
+                    $_SESSION['flash_error'] = 'Товар відсутній на складі.';
+                } else {
+                    $inCart = Cart::getQuantity($productId);
+                    $totalQty = $inCart + $qty;
+                    if ($totalQty > $stock) {
+                        $allowed = max(0, $stock - $inCart);
+                        if ($allowed <= 0) {
+                            $_SESSION['flash_error'] = 'У кошику вже максимальна кількість цього товару.';
+                        } else {
+                            Cart::add($productId, $allowed);
+                            $_SESSION['flash_error'] = "Доступно лише {$stock} шт. Додано {$allowed} шт.";
+                        }
+                    } else {
+                        Cart::add($productId, $qty);
+                        UserAction::log('add_to_cart', $productId);
+                    }
+                }
             }
         }
         header('Location: /cart/view');
@@ -59,10 +77,21 @@ class CartController extends Controller
         }
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $this->validateCsrf();
-            Cart::update(
-                intval($_POST['product_id'] ?? 0),
-                intval($_POST['quantity']   ?? 1)
-            );
+            $productId = intval($_POST['product_id'] ?? 0);
+            $qty       = intval($_POST['quantity'] ?? 1);
+
+            if ($productId > 0) {
+                $stock = Product::getStock($productId);
+                if ($stock <= 0) {
+                    Cart::remove($productId);
+                    $_SESSION['flash_error'] = 'Товар більше не доступний і був видалений з кошика.';
+                } elseif ($qty > $stock) {
+                    Cart::update($productId, $stock);
+                    $_SESSION['flash_error'] = "Доступно лише {$stock} шт. Кількість оновлено.";
+                } else {
+                    Cart::update($productId, $qty);
+                }
+            }
         }
         header('Location: /cart/view');
         exit();
@@ -86,9 +115,28 @@ class CartController extends Controller
             $userId = intval($_SESSION['user']['id']);
 
             foreach ($cartItems as $item) {
-                Order::AddOrder(intval($item['id']), $userId, intval($item['cart_qty']));
-                Product::decreaseStock(intval($item['id']), intval($item['cart_qty']));
-                UserAction::log('purchase', intval($item['id']));
+                $productId = intval($item['id']);
+                $qty = intval($item['cart_qty']);
+                if (!Product::isInStock($productId, $qty)) {
+                    $stock = Product::getStock($productId);
+                    $_SESSION['flash_error'] = $stock <= 0
+                        ? "Товар «{$item['name']}» відсутній на складі."
+                        : "Для товару «{$item['name']}» доступно лише {$stock} шт.";
+                    header('Location: /cart/view');
+                    exit();
+                }
+            }
+
+            foreach ($cartItems as $item) {
+                $productId = intval($item['id']);
+                $qty = intval($item['cart_qty']);
+                if (!Product::decreaseStock($productId, $qty)) {
+                    $_SESSION['flash_error'] = "Не вдалося оформити замовлення: товар «{$item['name']}» закінчився на складі.";
+                    header('Location: /cart/view');
+                    exit();
+                }
+                Order::AddOrder($productId, $userId, $qty);
+                UserAction::log('purchase', $productId);
             }
 
             $user = User::GetCurrentUser();
@@ -101,7 +149,6 @@ class CartController extends Controller
             exit();
         }
 
-        // GET — show order confirmation page before POST
         return $this->render('views/cart/view.php', [
             'cartItems' => $cartItems,
             'total'     => Cart::total(),
